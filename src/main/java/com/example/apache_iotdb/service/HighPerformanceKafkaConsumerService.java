@@ -191,6 +191,9 @@ public class HighPerformanceKafkaConsumerService {
                 // Process remaining messages in buffer
                 processRemainingMessages();
                 
+                // Wait a bit for remaining messages to be processed
+                Thread.sleep(2000); // Wait 2 seconds for async processing to complete
+                
                 long duration = System.currentTimeMillis() - startTime.get();
                 double rate = (totalProcessed.get() * 1000.0) / duration;
                 
