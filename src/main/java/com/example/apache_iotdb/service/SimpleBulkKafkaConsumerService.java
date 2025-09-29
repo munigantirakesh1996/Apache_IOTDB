@@ -119,7 +119,7 @@ public class SimpleBulkKafkaConsumerService {
 
                 // Poll for 6,000 messages
                 long pollStartTime = System.currentTimeMillis();
-                ConsumerRecords<String, String> records = consumer.poll(Duration.ofSeconds(30));
+                ConsumerRecords<String, String> records = consumer.poll(Duration.ofMillis(1000));
                 long pollDuration = System.currentTimeMillis() - pollStartTime;
 
                 if (records.isEmpty()) {

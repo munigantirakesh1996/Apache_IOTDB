@@ -14,6 +14,7 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
+import com.example.apache_iotdb.service.KafkaProducerService;
 import com.example.apache_iotdb.service.SimpleBulkKafkaConsumerService;
 
 /**
@@ -29,6 +30,40 @@ public class SimpleBulkController {
     @Autowired
     private SimpleBulkKafkaConsumerService simpleBulkConsumerService;
 
+    @Autowired
+    private KafkaProducerService producerService;
+
+    @PostMapping("/produce-6000-realtime-iotdb-messages")
+    public ResponseEntity<Map<String, Object>> produce6000RealTimeIoTDBMessages() {
+        try {
+            log.info("Starting production of 6,000 real-time IoTDB messages...");
+            
+            CompletableFuture<String> result = producerService.generateAndSend6000Messages();
+            String message = result.get();
+            
+            Map<String, Object> response = new HashMap<>();
+            response.put("status", "success");
+            response.put("message", message);
+            response.put("operation", "produce_6000_realtime_iotdb_messages");
+            response.put("dataType", "IoTDB TrainRRI Kavach Data");
+            response.put("measurements", "80+ IoTDB measurements per message");
+            response.put("devicePath", "root.db.Kavach.TrainRRI.Station_101");
+            
+            log.info("Real-time IoTDB message production completed: {}", message);
+            return ResponseEntity.ok(response);
+            
+        } catch (Exception e) {
+            log.error("Failed to produce real-time IoTDB messages: {}", e.getMessage(), e);
+            
+            Map<String, Object> errorResponse = new HashMap<>();
+            errorResponse.put("status", "error");
+            errorResponse.put("message", "Failed to produce real-time IoTDB messages: " + e.getMessage());
+            errorResponse.put("operation", "produce_6000_realtime_iotdb_messages");
+            
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(errorResponse);
+        }
+    }
+    
     /**
      * Start simple bulk consumption
      * Polls 6,000 messages and performs single bulk insert
@@ -115,4 +150,6 @@ public class SimpleBulkController {
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(errorResponse);
         }
     }
+
+
 }

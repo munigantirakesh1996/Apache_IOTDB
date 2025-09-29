@@ -27,32 +27,6 @@ public class IoTDBController {
     @Autowired
     private com.example.apache_iotdb.service.IoTDB6000RPS ioTDB6000RPSService;
     
-    @Autowired
-    private com.example.apache_iotdb.service.OptimizedIoTDBService optimizedIoTDBService;
-    
-    @PostMapping("/insert-data")
-    public String insertData() throws InterruptedException {
-        
-        // Use optimized service for better performance
-        optimizedIoTDBService.insert6000RecordsOptimized();
-        
-        // Verify the insertion
-        optimizedIoTDBService.verifyInsertedData();
-        
-        return "Data insertion completed for 6000 records using optimized service.";
-    }
-    
-    // @PostMapping("/insert-data-legacy")
-    // public String insertDataLegacy() throws InterruptedException {
-        
-    //     ioTDB6000RPSService.insertDataWithThreadsV4ForDuration(1); // Run for 1 second
-
-    //     ioTDBService.insertBulkDataV5();
-    //     // ioTDBService.insertDataWithThreadsV4();
-    //     // ioTDBService.testConnectivityWithInsert();
-    //     return "Data insertion triggered for 6000 devices using legacy service.";
-    // }
-
     @PostMapping("/insert-data-legacy")
     public ResponseEntity<Map<String, Object>> insertDataLegacy() {
         try {
