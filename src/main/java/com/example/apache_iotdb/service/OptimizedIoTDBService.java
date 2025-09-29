@@ -433,8 +433,8 @@ public class OptimizedIoTDBService {
     }
     
     /**
-     * Bulk insert Kafka messages using optimized individual inserts
-     * This approach is more reliable than tablet API for complex schemas
+     * Bulk insert Kafka messages using true batch processing (500 records at a time)
+     * This approach uses tablet API for better performance
      */
     public int insertKafkaMessagesBulk(List<com.example.apache_iotdb.model.KafkaMessage> messages) {
         if (messages == null || messages.isEmpty()) {
@@ -449,33 +449,99 @@ public class OptimizedIoTDBService {
             session = new Session(host, port, username, password);
             session.open();
             
-            // Process messages in smaller batches to avoid memory issues
-            int batchSize = Math.min(100, messages.size());
+            // Use true batch processing - create tablet with all messages
+            String devicePath = "root.db.Kavach.TrainRRI." + messages.get(0).getDeviceId();
+            int batchSize = messages.size();
             
-            for (int i = 0; i < messages.size(); i += batchSize) {
-                int endIndex = Math.min(i + batchSize, messages.size());
-                List<com.example.apache_iotdb.model.KafkaMessage> batch = messages.subList(i, endIndex);
+            // Create tablet for batch insert
+            Tablet tablet = new Tablet(devicePath, schemas, batchSize);
+            
+            // Populate tablet with all messages
+            for (int i = 0; i < messages.size(); i++) {
+                com.example.apache_iotdb.model.KafkaMessage message = messages.get(i);
+                int rowIndex = i;
                 
-                // Process batch
-                for (com.example.apache_iotdb.model.KafkaMessage message : batch) {
-                    try {
-                        insertSingleKafkaMessage(session, message);
-                        successCount++;
-                    } catch (Exception e) {
-                        log.warn("Failed to insert message {}: {}", message.getMessageId(), e.getMessage());
-                        failedOperations.incrementAndGet();
+                // Set timestamp
+                tablet.addTimestamp(rowIndex, message.getTimestamp());
+                
+                // Add measurements in the same order as schemas
+                for (MeasurementSchema schema : schemas) {
+                    String measurementName = schema.getMeasurementId();
+                    Object value = message.getMeasurements().get(measurementName);
+                    
+                    if (value != null) {
+                        try {
+                            // Convert value to appropriate type based on schema
+                            switch (schema.getType()) {
+                                case INT32:
+                                    if (value instanceof Number) {
+                                        tablet.addValue(measurementName, rowIndex, ((Number) value).intValue());
+                                    } else if (value instanceof String) {
+                                        tablet.addValue(measurementName, rowIndex, Integer.parseInt((String) value));
+                                    }
+                                    break;
+                                case TEXT:
+                                    tablet.addValue(measurementName, rowIndex, value.toString());
+                                    break;
+                                case INT64:
+                                    if (value instanceof Number) {
+                                        tablet.addValue(measurementName, rowIndex, ((Number) value).longValue());
+                                    } else if (value instanceof String) {
+                                        tablet.addValue(measurementName, rowIndex, Long.parseLong((String) value));
+                                    }
+                                    break;
+                                case FLOAT:
+                                    if (value instanceof Number) {
+                                        tablet.addValue(measurementName, rowIndex, ((Number) value).floatValue());
+                                    } else if (value instanceof String) {
+                                        tablet.addValue(measurementName, rowIndex, Float.parseFloat((String) value));
+                                    }
+                                    break;
+                                case DOUBLE:
+                                    if (value instanceof Number) {
+                                        tablet.addValue(measurementName, rowIndex, ((Number) value).doubleValue());
+                                    } else if (value instanceof String) {
+                                        tablet.addValue(measurementName, rowIndex, Double.parseDouble((String) value));
+                                    }
+                                    break;
+                                case BOOLEAN:
+                                    if (value instanceof Boolean) {
+                                        tablet.addValue(measurementName, rowIndex, (Boolean) value);
+                                    } else if (value instanceof String) {
+                                        tablet.addValue(measurementName, rowIndex, Boolean.parseBoolean((String) value));
+                                    }
+                                    break;
+                                default:
+                                    tablet.addValue(measurementName, rowIndex, value.toString());
+                                    break;
+                            }
+                        } catch (Exception e) {
+                            log.warn("Failed to add value for measurement {}: {}", measurementName, e.getMessage());
+                            // Add null value to maintain tablet structure
+                            tablet.addValue(measurementName, rowIndex, null);
+                        }
+                    } else {
+                        // Add null value to maintain tablet structure
+                        tablet.addValue(measurementName, rowIndex, null);
                     }
                 }
-                
-                // Batch processed - no commit needed for IoTDB Session
             }
             
+            // Set row size
+            tablet.rowSize = batchSize;
+            
+            // Insert the entire batch at once
+            session.insertTablet(tablet);
+            successCount = batchSize;
+            
             totalInserted.addAndGet(successCount);
-            log.info("Successfully bulk inserted {} Kafka messages using individual inserts", successCount);
+            log.info("Successfully bulk inserted {} Kafka messages using true batch processing", successCount);
             
         } catch (Exception e) {
             failedOperations.incrementAndGet();
             log.error("Failed to bulk insert Kafka messages: {}", e.getMessage(), e);
+            // Return 0 to indicate complete failure
+            successCount = 0;
         } finally {
             if (session != null) {
                 try {

@@ -90,18 +90,22 @@ public class HighPerformanceKafkaConsumerService {
     @Value("${kafka.high.performance.threads:8}")
     private int processingThreads;
     
-    @Value("${kafka.high.performance.buffer.size:10000}")
-    private int bufferSize;
     
     private final ObjectMapper objectMapper = new ObjectMapper();
     private KafkaConsumer<String, String> consumer;
     private ExecutorService processingExecutor;
     private ScheduledExecutorService scheduledExecutor;
     private ConcurrentLinkedQueue<KafkaMessage> messageBuffer;
-    private AtomicBoolean isRunning = new AtomicBoolean(false);
-    private AtomicLong totalProcessed = new AtomicLong(0);
-    private AtomicLong totalInserted = new AtomicLong(0);
-    private AtomicLong startTime = new AtomicLong(0);
+    private final AtomicBoolean isRunning = new AtomicBoolean(false);
+    private final AtomicLong totalProcessed = new AtomicLong(0);
+    private final AtomicLong totalInserted = new AtomicLong(0);
+    private final AtomicLong startTime = new AtomicLong(0);
+    
+    // Simple failure tracking
+    private final AtomicLong totalFailed = new AtomicLong(0);
+    
+    // Async operation tracking
+    private final AtomicLong activeAsyncOperations = new AtomicLong(0);
     
     /**
      * Initialize High-Performance Kafka Consumer
@@ -143,6 +147,7 @@ public class HighPerformanceKafkaConsumerService {
         log.info("High-Performance Kafka Consumer initialized with {} processing threads", processingThreads);
     }
     
+    
     /**
      * Start high-performance consumption with 6,000+ msg/sec capability
      */
@@ -165,7 +170,7 @@ public class HighPerformanceKafkaConsumerService {
                 // Start performance monitor
                 startPerformanceMonitor();
                 
-                // Main consumption loop
+                // Main consumption loop with offset management
                 while (isRunning.get() && totalProcessed.get() < maxRecords) {
                     long pollStartTime = System.currentTimeMillis();
                     ConsumerRecords<String, String> records = consumer.poll(Duration.ofMillis(bulkTimeoutMs));
@@ -184,22 +189,34 @@ public class HighPerformanceKafkaConsumerService {
                         (pollEndTime - pollStartTime),
                         maxPollRecords);
                     
-                    // Process records in parallel
-                    processRecordsInParallel(records);
+                    // Process records in parallel with offset tracking
+                    processRecordsInParallelWithOffsetManagement(records);
                 }
                 
                 // Process remaining messages in buffer
                 processRemainingMessages();
                 
-                // Wait a bit for remaining messages to be processed
-                Thread.sleep(2000); // Wait 2 seconds for async processing to complete
+                // Wait for all async processing to complete
+                waitForAllProcessingToComplete();
+                
+                // Simple approach: Only commit offsets if ALL records were successfully inserted
+                if (totalFailed.get() == 0 && totalInserted.get() == totalProcessed.get()) {
+                    commitOffsetsSafely();
+                    log.info("[OFFSET] {} - Successfully committed offsets for ALL {} records", 
+                        java.time.Instant.now().toString(), totalInserted.get());
+                } else {
+                    log.warn("[OFFSET] {} - NOT committing offsets due to failures. Processed: {}, Inserted: {}, Failed: {}", 
+                        java.time.Instant.now().toString(), totalProcessed.get(), totalInserted.get(), totalFailed.get());
+                    log.warn("[OFFSET] Kafka will re-deliver the entire batch on next poll");
+                }
                 
                 long duration = System.currentTimeMillis() - startTime.get();
                 double rate = (totalProcessed.get() * 1000.0) / duration;
                 
                 String result = String.format(
-                    "High-performance consumption completed. Processed: %d, Inserted: %d, Duration: %dms, Rate: %.2f msg/sec",
-                    totalProcessed.get(), totalInserted.get(), duration, rate
+                    "High-performance consumption completed. Processed: %d, Inserted: %d, Failed: %d, Duration: %dms, Rate: %.2f msg/sec, Success Rate: %.2f%%",
+                    totalProcessed.get(), totalInserted.get(), totalFailed.get(), duration, rate,
+                    totalProcessed.get() > 0 ? (totalInserted.get() * 100.0) / totalProcessed.get() : 0
                 );
                 
                 log.info(result);
@@ -215,13 +232,13 @@ public class HighPerformanceKafkaConsumerService {
     }
     
     /**
-     * Process records in parallel using thread pool
+     * Process records in parallel with offset management for data integrity
      */
-    private void processRecordsInParallel(ConsumerRecords<String, String> records) {
+    private void processRecordsInParallelWithOffsetManagement(ConsumerRecords<String, String> records) {
         long processingStartTime = System.currentTimeMillis();
         List<CompletableFuture<Void>> futures = new ArrayList<>();
         
-        log.info("[PROCESSING] {} - Starting parallel processing of {} records", 
+        log.info("[PROCESSING] {} - Starting parallel processing of {} records with offset management", 
             java.time.Instant.now().toString(), records.count());
         
         for (ConsumerRecord<String, String> record : records) {
@@ -242,6 +259,7 @@ public class HighPerformanceKafkaConsumerService {
                 } catch (Exception e) {
                     log.error("[PROCESSING] {} - Failed to process record: {}", 
                         java.time.Instant.now().toString(), e.getMessage());
+                    totalFailed.incrementAndGet();
                 }
             }, processingExecutor);
             
@@ -249,7 +267,7 @@ public class HighPerformanceKafkaConsumerService {
         }
         
         // Wait for all processing to complete
-        CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).join();
+        CompletableFuture.allOf(futures.toArray(new CompletableFuture<?>[0])).join();
         
         long processingEndTime = System.currentTimeMillis();
         log.info("[PROCESSING] {} - Completed parallel processing of {} records in {}ms", 
@@ -258,13 +276,13 @@ public class HighPerformanceKafkaConsumerService {
             (processingEndTime - processingStartTime));
     }
     
+    
     /**
      * Start batch processor for IoTDB insertion
      */
     private void startBatchProcessor() {
         scheduledExecutor.scheduleAtFixedRate(() -> {
             if (!messageBuffer.isEmpty()) {
-                long batchStartTime = System.currentTimeMillis();
                 List<KafkaMessage> batch = new ArrayList<>();
                 KafkaMessage message;
                 
@@ -287,13 +305,17 @@ public class HighPerformanceKafkaConsumerService {
     }
     
     /**
-     * Insert batch to IoTDB asynchronously
+     * Insert batch to IoTDB asynchronously - Simple bulk insert approach
      */
     private void insertBatchToIoTDBAsync(List<KafkaMessage> messages) {
+        // Track async operation
+        activeAsyncOperations.incrementAndGet();
+        
         CompletableFuture.runAsync(() -> {
             long iotdbStartTime = System.currentTimeMillis();
+            
             try {
-                log.info("[IOTDB] {} - Starting IoTDB insertion of {} messages", 
+                log.info("[IOTDB] {} - Starting IoTDB bulk insertion of {} messages", 
                     java.time.Instant.now().toString(), messages.size());
                 
                 // Get device path from first message
@@ -304,45 +326,55 @@ public class HighPerformanceKafkaConsumerService {
                 log.info("[IOTDB] {} - Database count BEFORE insertion: {}", 
                     java.time.Instant.now().toString(), countBefore);
                 
-                // Use native tablet API for bulk insert (much more efficient!)
+                // Single bulk insert of ALL messages at once
                 int successCount = iotdbService.insertKafkaMessagesBulk(messages);
-                int errorCount = messages.size() - successCount;
                 
-                log.info("[IOTDB] {} - Bulk insert results: Success={}, Errors={}", 
-                    java.time.Instant.now().toString(), successCount, errorCount);
+                if (successCount == messages.size()) {
+                    // All messages inserted successfully
+                    totalInserted.addAndGet(successCount);
+                    log.info("[IOTDB] {} - SUCCESS: All {} messages inserted to IoTDB", 
+                        java.time.Instant.now().toString(), successCount);
+                } else {
+                    // Partial or complete failure - mark as failed
+                    totalFailed.addAndGet(messages.size());
+                    log.error("[IOTDB] {} - FAILURE: Only {} out of {} messages inserted", 
+                        java.time.Instant.now().toString(), successCount, messages.size());
+                }
                 
-                totalInserted.addAndGet(successCount);
                 long iotdbEndTime = System.currentTimeMillis();
                 
                 // Get count after insertion
                 long countAfter = iotdbService.getRecordCount(devicePath);
                 long actualInserted = countAfter - countBefore;
                 
-                log.info("[IOTDB] {} - Successfully inserted {} messages to IoTDB in {}ms", 
+                log.info("[IOTDB] {} - Bulk insert completed in {}ms. Expected: {}, Actual: {}", 
                     java.time.Instant.now().toString(), 
-                    messages.size(),
-                    (iotdbEndTime - iotdbStartTime));
+                    (iotdbEndTime - iotdbStartTime),
+                    successCount, actualInserted);
                 
                 log.info("[IOTDB] {} - Database count AFTER insertion: {} (Added: {})", 
                     java.time.Instant.now().toString(), countAfter, actualInserted);
                 
-                if (totalInserted.get() % 1000 == 0) {
-                    log.info("[IOTDB] {} - Milestone: {} total messages inserted to IoTDB", 
-                        java.time.Instant.now().toString(), totalInserted.get());
-                }
-                
             } catch (Exception e) {
                 long iotdbErrorTime = System.currentTimeMillis();
-                log.error("[IOTDB] {} - Failed to insert {} messages to IoTDB after {}ms: {}", 
+                log.error("[IOTDB] {} - FAILURE: Bulk insert failed for {} messages after {}ms: {}", 
                     java.time.Instant.now().toString(),
                     messages.size(),
                     (iotdbErrorTime - iotdbStartTime),
                     e.getMessage(), e);
+                
+                // Mark all messages as failed
+                totalFailed.addAndGet(messages.size());
+            } finally {
+                // Mark async operation as complete
+                activeAsyncOperations.decrementAndGet();
+                log.debug("[ASYNC] {} - Completed async IoTDB operation. Active operations: {}", 
+                    java.time.Instant.now().toString(), activeAsyncOperations.get());
             }
         }, processingExecutor);
     }
     
-    // Note: Individual insert method removed - now using bulk tablet API for better performance
+    
     
     /**
      * Process remaining messages in buffer
@@ -357,6 +389,72 @@ public class HighPerformanceKafkaConsumerService {
         
         if (!remainingMessages.isEmpty()) {
             insertBatchToIoTDBAsync(remainingMessages);
+        }
+    }
+    
+    /**
+     * Wait for all async processing to complete (production-ready approach)
+     * This ensures no data loss and proper offset management
+     * @return true if all processing was successful, false if any failures occurred
+     */
+    private boolean waitForAllProcessingToComplete() {
+        int maxWaitTime = 30000; // 30 seconds max wait
+        int checkInterval = 100; // Check every 100ms
+        int totalChecks = maxWaitTime / checkInterval;
+        
+        log.info("Waiting for all async processing to complete...");
+        
+        for (int i = 0; i < totalChecks; i++) {
+            // Check if buffer is empty, ALL records were processed, AND no async operations are running
+            if (messageBuffer.isEmpty() && 
+                totalInserted.get() == totalProcessed.get() && 
+                activeAsyncOperations.get() == 0) {
+                boolean allSuccessful = (totalFailed.get() == 0);
+                log.info("All processing completed. Processed: {}, Inserted: {}, Failed: {}, Active Async: {}, Success: {}", 
+                    totalProcessed.get(), totalInserted.get(), totalFailed.get(), activeAsyncOperations.get(), allSuccessful);
+                return allSuccessful;
+            }
+            
+            try {
+                Thread.sleep(checkInterval);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                log.warn("Wait interrupted: {}", e.getMessage());
+                break;
+            }
+            
+            if (i % 10 == 0) { // Log every 1 second
+                log.info("Still processing... Buffer size: {}, Processed: {}, Inserted: {}, Failed: {}, Active Async: {}", 
+                    messageBuffer.size(), totalProcessed.get(), totalInserted.get(), totalFailed.get(), activeAsyncOperations.get());
+            }
+        }
+        
+        // If we reach here, check if all records were actually inserted
+        boolean allRecordsInserted = (totalInserted.get() == totalProcessed.get());
+        boolean allSuccessful = (totalFailed.get() == 0) && allRecordsInserted;
+        
+        if (!allRecordsInserted) {
+            long missingRecords = totalProcessed.get() - totalInserted.get();
+            totalFailed.addAndGet(missingRecords);
+            log.error("Timeout reached with {} missing records. Adding to failed count.", missingRecords);
+        }
+        
+        log.warn("Timeout reached. Final status - Processed: {}, Inserted: {}, Failed: {}, Buffer size: {}, Active Async: {}, Success: {}", 
+            totalProcessed.get(), totalInserted.get(), totalFailed.get(), messageBuffer.size(), activeAsyncOperations.get(), allSuccessful);
+        return allSuccessful;
+    }
+    
+    /**
+     * Safely commit Kafka offsets only after successful processing
+     */
+    private void commitOffsetsSafely() {
+        try {
+            if (consumer != null) {
+                consumer.commitSync();
+                log.info("[OFFSET] Successfully committed Kafka offsets");
+            }
+        } catch (Exception e) {
+            log.error("[OFFSET] Failed to commit offsets: {}", e.getMessage(), e);
         }
     }
     
@@ -396,9 +494,11 @@ public class HighPerformanceKafkaConsumerService {
             metrics.put("isRunning", isRunning.get());
             metrics.put("totalProcessed", totalProcessed.get());
             metrics.put("totalInserted", totalInserted.get());
+            metrics.put("totalFailed", totalFailed.get());
             metrics.put("bufferSize", messageBuffer.size());
             metrics.put("duration", duration);
             metrics.put("rate", (totalProcessed.get() * 1000.0) / duration);
+            metrics.put("successRate", totalProcessed.get() > 0 ? (totalInserted.get() * 100.0) / totalProcessed.get() : 0);
             metrics.put("timestamp", currentTime);
             
             return metrics;
@@ -415,6 +515,7 @@ public class HighPerformanceKafkaConsumerService {
             consumer.close();
             log.info("High-Performance Kafka Consumer closed");
         }
+        
         
         if (processingExecutor != null) {
             processingExecutor.shutdown();
