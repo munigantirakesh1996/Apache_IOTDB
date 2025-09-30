@@ -95,18 +95,36 @@ public class KafkaConsumerService {
         props.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class.getName());
         
         // Consumer configuration
-        props.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, autoOffsetReset);
-        props.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, enableAutoCommit);
-        props.put(ConsumerConfig.AUTO_COMMIT_INTERVAL_MS_CONFIG, autoCommitIntervalMs);
-        props.put(ConsumerConfig.MAX_POLL_RECORDS_CONFIG, maxPollRecords);
-        props.put(ConsumerConfig.SESSION_TIMEOUT_MS_CONFIG, sessionTimeoutMs);
-        props.put(ConsumerConfig.HEARTBEAT_INTERVAL_MS_CONFIG, heartbeatIntervalMs);
+        // props.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, autoOffsetReset);
+        // props.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, enableAutoCommit);
+        // props.put(ConsumerConfig.AUTO_COMMIT_INTERVAL_MS_CONFIG, autoCommitIntervalMs);
+        // props.put(ConsumerConfig.MAX_POLL_RECORDS_CONFIG, maxPollRecords);
+        // props.put(ConsumerConfig.SESSION_TIMEOUT_MS_CONFIG, sessionTimeoutMs);
+        // props.put(ConsumerConfig.HEARTBEAT_INTERVAL_MS_CONFIG, heartbeatIntervalMs);
         
-        // Performance optimizations
-        props.put(ConsumerConfig.FETCH_MIN_BYTES_CONFIG, 1);
-        props.put(ConsumerConfig.FETCH_MAX_WAIT_MS_CONFIG, 500);
-        props.put(ConsumerConfig.MAX_PARTITION_FETCH_BYTES_CONFIG, 1048576);
+        // // Performance optimizations
+        // props.put(ConsumerConfig.FETCH_MIN_BYTES_CONFIG, 1);
+        // props.put(ConsumerConfig.FETCH_MAX_WAIT_MS_CONFIG, 500);
+        // props.put(ConsumerConfig.MAX_PARTITION_FETCH_BYTES_CONFIG, 1048576);
         
+        // props.put("bootstrap.servers", kafkaBootstrapServers);
+        // props.put("group.id", groupId);
+
+        // props.put("key.deserializer", "org.apache.kafka.common.serialization.StringDeserializer");
+        // props.put("value.deserializer", "org.apache.kafka.common.serialization.ByteArrayDeserializer");
+
+        props.put("auto.offset.reset", "latest");
+        props.put("enable.auto.commit", "false");
+
+        props.put("session.timeout.ms", "45000");
+        props.put("heartbeat.interval.ms", "15000");
+
+        props.put("max.poll.records", "5000");
+        props.put("fetch.min.bytes", "1");
+        props.put("fetch.max.bytes", "52428800"); // 50 MB
+        props.put("fetch.max.wait.ms", "500");
+        props.put("max.partition.fetch.bytes", "10485760"); // 10 MB
+        props.put("connections.max.idle.ms", "540000");
         consumer = new KafkaConsumer<>(props);
         executorService = Executors.newFixedThreadPool(2);
         

@@ -11,6 +11,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
+import javax.annotation.PostConstruct;
 import javax.annotation.PreDestroy;
 
 import org.apache.iotdb.isession.SessionDataSet;
@@ -54,7 +55,7 @@ public class OptimizedIoTDBService {
     
     // Session pool for better performance
     private final List<Session> sessionPool = new ArrayList<>();
-    private final Semaphore sessionSemaphore;
+    private Semaphore sessionSemaphore;
     private final ExecutorService executorService;
     private final List<MeasurementSchema> schemas = new ArrayList<>();
     
@@ -63,9 +64,16 @@ public class OptimizedIoTDBService {
     private final AtomicInteger failedOperations = new AtomicInteger(0);
     
     public OptimizedIoTDBService() {
-        this.sessionSemaphore = new Semaphore(connectionPoolSize);
         this.executorService = Executors.newFixedThreadPool(50); // Reduced from 1000
         initSchemas();
+    }
+    
+    @PostConstruct
+    public void init() {
+        // Initialize session pool after Spring has injected all @Value properties
+        log.info("Initializing OptimizedIoTDBService with connectionPoolSize: {}, host: {}, port: {}", 
+                connectionPoolSize, host, port);
+        this.sessionSemaphore = new Semaphore(connectionPoolSize);
         initializeSessionPool();
     }
     
@@ -638,6 +646,688 @@ public class OptimizedIoTDBService {
         // Insert the tablet
         session.insertTablet(tablet);
     }
+    
+    /**
+     * Execute the specific Kavach TrainRRI query with pagination support using cursor-based approach
+     * This avoids the performance issue of large OFFSET values
+     */
+    public com.example.apache_iotdb.model.TimedQueryResponse executeKavachTrainRRIQueryPaginated(
+            String startDate, String endDate, Long lastTimestamp, Integer limit) {
+        
+        long startNanoTime = System.nanoTime();
+        java.time.LocalDateTime queryStartTime = java.time.LocalDateTime.now();
+        Session session = null;
+        
+        try {
+            // Get session from pool
+            session = getSession();
+            
+            // Set default limit if not provided
+            if (limit == null) limit = 1000;
+            
+            // Build cursor-based query instead of using OFFSET
+            String timeCondition;
+            if (lastTimestamp != null) {
+                // For pagination: get records after the last seen timestamp
+                timeCondition = String.format("time > %d AND time >= %sT00:00:00 AND time <= %sT00:00:00", 
+                    lastTimestamp, startDate, endDate);
+            } else {
+                // For first page: normal time range
+                timeCondition = String.format("time >= %sT00:00:00 AND time <= %sT00:00:00", 
+                    startDate, endDate);
+            }
+            
+            String query = String.format("""
+                SELECT 
+                    message_date,
+                    message_time,
+                    stationary_kavach_id,
+                    message_sequence,
+                    nms_system_id,
+                    system_version,
+                    packet_name,
+                    sender_identifier,
+                    receiver_identifier,
+                    packet_message_length,
+                    frame_number,
+                    packet_message_sequence,
+                    border_rfid_tag,
+                    onboard_kavach_identity,
+                    sub_pkt_type,
+                    sub_pkt_len_ma,
+                    frame_offset,
+                    dst_loco_sos,
+                    train_section_type,
+                    line_number,
+                    line_name,
+                    type_of_signal,
+                    signal_ov,
+                    stop_signal,
+                    current_sig_aspect,
+                    next_sig_aspect,
+                    authority_type,
+                    approaching_signal_distance,
+                    authorized_speed,
+                    ma_wrt_sig,
+                    req_shorten_ma,
+                    new_ma,
+                    train_length_info_sts,
+                    trn_len_info_type,
+                    ref_frame_num_tlm,
+                    ref_offset_int_tlm,
+                    next_stn_comm,
+                    appr_stn_ilc_ibs_id,
+                    mac_code,
+                    crc
+                FROM root.db.Kavach.TrainRRI.*
+                WHERE %s
+                ORDER BY time ASC
+                LIMIT %d
+                ALIGN BY DEVICE
+                """, timeCondition, limit);
+            
+            log.info("Executing Kavach TrainRRI paginated query: {}", query);
+            
+            // Record time when query is sent to database
+            long queryRequestNanoTime = System.nanoTime();
+            
+            // Execute paginated query without object mapping - just measure execution time
+            try (var queryResult = session.executeQueryStatement(query)) {
+                long queryResponseNanoTime = System.nanoTime();
+                long executionTimeNanos = queryResponseNanoTime - queryRequestNanoTime;
+                
+                java.time.LocalDateTime queryEndTime = java.time.LocalDateTime.now();
+                
+                // Get only the cursor timestamp for next page (minimal processing)
+                Long lastSeenTimestamp = null;
+                if (queryResult.hasNext()) {
+                    // Get the last timestamp by iterating to the end (no object mapping)
+                    while (queryResult.hasNext()) {
+                        var record = queryResult.next();
+                        lastSeenTimestamp = record.getTimestamp();
+                    }
+                }
+                
+                long executionTimeMs = executionTimeNanos / 1_000_000;
+                
+                log.info("Paginated query executed successfully. Execution time: {}ms ({}ns)", 
+                        executionTimeMs, executionTimeNanos);
+                
+                return com.example.apache_iotdb.model.TimedQueryResponse.builder()
+                        .status("success")
+                        .message(String.format("Paginated query executed successfully (cursor-based) in %dms. Raw query results available.", 
+                            executionTimeMs))
+                        .queryStartTime(queryStartTime)
+                        .queryEndTime(queryEndTime)
+                        .executionTimeMs(executionTimeMs)
+                        .executionTimeNanos(executionTimeNanos)
+                        .totalRecords(-1) // No counting performed
+                        .results(null) // No object mapping performed
+                        .lastTimestamp(lastSeenTimestamp) // For next page cursor
+                        .hasNextPage(lastSeenTimestamp != null) // Has next page if we got results
+                        .build();
+            }
+                    
+        } catch (Exception e) {
+            long errorNanoTime = System.nanoTime();
+            java.time.LocalDateTime errorTime = java.time.LocalDateTime.now();
+            long executionTimeNanos = errorNanoTime - startNanoTime;
+            
+            log.error("Failed to execute Kavach TrainRRI paginated query: {}", e.getMessage(), e);
+            
+            return com.example.apache_iotdb.model.TimedQueryResponse.builder()
+                    .status("error")
+                    .message("Paginated query execution failed: " + e.getMessage())
+                    .queryStartTime(queryStartTime)
+                    .queryEndTime(errorTime)
+                    .executionTimeMs(executionTimeNanos / 1_000_000)
+                    .executionTimeNanos(executionTimeNanos)
+                    .totalRecords(0)
+                    .results(null)
+                    .build();
+        } finally {
+            if (session != null) {
+                releaseSession();
+            }
+        }
+    }
+    
+    /**
+     * Execute count query with GROUP BY LEVEL for performance measurement
+     */
+    public com.example.apache_iotdb.model.TimedQueryResponse executeKavachTrainRRICountQuery(
+            String startDate, String endDate, String countColumn, Integer groupByLevel) {
+        
+        long startNanoTime = System.nanoTime();
+        java.time.LocalDateTime queryStartTime = java.time.LocalDateTime.now();
+        Session session = null;
+        
+        try {
+            // Get session from pool
+            session = getSession();
+            
+            // Set default values
+            if (countColumn == null || countColumn.trim().isEmpty()) {
+                countColumn = "message_date";
+            }
+            // groupByLevel not used in single total count query
+            
+            // Build the count query - single total count (no GROUP BY for single result)
+            String query = String.format("""
+                SELECT 
+                    count(%s) 
+                FROM 
+                    root.db.Kavach.TrainRRI.* 
+                WHERE time >= %sT00:00:00 AND time <= %sT00:00:00
+                """, countColumn, startDate, endDate);
+            
+            log.info("Executing Kavach TrainRRI count query: {}", query);
+            
+            // Record time when query is sent to database
+            long queryRequestNanoTime = System.nanoTime();
+            
+            // Execute count query and get single total count result
+            long totalRecordCount = 0;
+            
+            try (var queryResult = session.executeQueryStatement(query)) {
+                long queryResponseNanoTime = System.nanoTime();
+                long executionTimeNanos = queryResponseNanoTime - queryRequestNanoTime;
+                
+                java.time.LocalDateTime queryEndTime = java.time.LocalDateTime.now();
+                
+                // Process single count result - just get the first field (total count)
+                if (queryResult.hasNext()) {
+                    var record = queryResult.next();
+                    totalRecordCount = record.getFields().get(0).getLongV(); // First field = total count
+                }
+                
+                long executionTimeMs = executionTimeNanos / 1_000_000;
+                
+                log.info("Count query executed successfully. Total Records: {}, Execution time: {}ms ({}ns)", 
+                        totalRecordCount, executionTimeMs, executionTimeNanos);
+                
+                // Create single result with just the total count
+                com.example.apache_iotdb.model.TimedQueryResponse.KavachQueryResult singleResult = 
+                    com.example.apache_iotdb.model.TimedQueryResponse.KavachQueryResult.builder()
+                        .timestamp(System.currentTimeMillis())
+                        .deviceId("TOTAL_COUNT")
+                        .messageDate("COUNT_RESULT")
+                        .messageSequence((int)totalRecordCount) // Store total count here
+                        .build();
+                
+                List<com.example.apache_iotdb.model.TimedQueryResponse.KavachQueryResult> results = new ArrayList<>();
+                results.add(singleResult);
+                
+                return com.example.apache_iotdb.model.TimedQueryResponse.builder()
+                        .status("success")
+                        .message(String.format("Count query executed successfully. Total records: %d", totalRecordCount))
+                        .queryStartTime(queryStartTime)
+                        .queryEndTime(queryEndTime)
+                        .executionTimeMs(executionTimeMs)
+                        .executionTimeNanos(executionTimeNanos)
+                        .totalRecords(1) // Single result row
+                        .results(results) // Single result with total count
+                        .pageSize(1)
+                        .hasNextPage(false)
+                        .build();
+            }
+                    
+        } catch (Exception e) {
+            long errorNanoTime = System.nanoTime();
+            java.time.LocalDateTime errorTime = java.time.LocalDateTime.now();
+            long executionTimeNanos = errorNanoTime - startNanoTime;
+            
+            log.error("Failed to execute Kavach TrainRRI count query: {}", e.getMessage(), e);
+            
+            return com.example.apache_iotdb.model.TimedQueryResponse.builder()
+                    .status("error")
+                    .message("Count query execution failed: " + e.getMessage())
+                    .queryStartTime(queryStartTime)
+                    .queryEndTime(errorTime)
+                    .executionTimeMs(executionTimeNanos / 1_000_000)
+                    .executionTimeNanos(executionTimeNanos)
+                    .totalRecords(0)
+                    .results(null)
+                    .build();
+        } finally {
+            if (session != null) {
+                releaseSession();
+            }
+        }
+    }
+    
+    /**
+     * Execute the specific Kavach TrainRRI query with precise timing measurement
+     */
+    public com.example.apache_iotdb.model.TimedQueryResponse executeKavachTrainRRIQuery(
+            String startDate, String endDate) {
+        
+        long startNanoTime = System.nanoTime();
+        java.time.LocalDateTime queryStartTime = java.time.LocalDateTime.now();
+        Session session = null;
+        
+        try {
+            // Get session from pool
+            session = getSession();
+            
+            // Build the specific query
+            String query = String.format("""
+                SELECT 
+                    message_date,
+                    message_time,
+                    stationary_kavach_id,
+                    message_sequence,
+                    nms_system_id,
+                    system_version,
+                    packet_name,
+                    sender_identifier,
+                    receiver_identifier,
+                    packet_message_length,
+                    frame_number,
+                    packet_message_sequence,
+                    border_rfid_tag,
+                    onboard_kavach_identity,
+                    sub_pkt_type,
+                    sub_pkt_len_ma,
+                    frame_offset,
+                    dst_loco_sos,
+                    train_section_type,
+                    line_number,
+                    line_name,
+                    type_of_signal,
+                    signal_ov,
+                    stop_signal,
+                    current_sig_aspect,
+                    next_sig_aspect,
+                    authority_type,
+                    approaching_signal_distance,
+                    authorized_speed,
+                    ma_wrt_sig,
+                    req_shorten_ma,
+                    new_ma,
+                    train_length_info_sts,
+                    trn_len_info_type,
+                    ref_frame_num_tlm,
+                    ref_offset_int_tlm,
+                    next_stn_comm,
+                    appr_stn_ilc_ibs_id,
+                    mac_code,
+                    crc
+                FROM root.db.Kavach.TrainRRI.*
+                WHERE time >= %sT00:00:00 AND time <= %sT00:00:00
+                ALIGN BY DEVICE
+                """, startDate, endDate);
+            
+            log.info("Executing Kavach TrainRRI query: {}", query);
+            
+            // Record time when query is sent to database
+            long queryRequestNanoTime = System.nanoTime();
+            
+            // Execute query directly without object mapping - just measure execution time
+            try (var queryResult = session.executeQueryStatement(query)) {
+                long queryResponseNanoTime = System.nanoTime();
+                long executionTimeNanos = queryResponseNanoTime - queryRequestNanoTime;
+                
+                java.time.LocalDateTime queryEndTime = java.time.LocalDateTime.now();
+                
+                // Count results from the queryResult itself
+                long totalCount = 0;
+                while (queryResult.hasNext()) {
+                    queryResult.next(); // Skip through results to count them
+                    totalCount++;
+                }
+                
+                long executionTimeMs = executionTimeNanos / 1_000_000;
+                
+                log.info("Timed query executed successfully. Execution time: {}ms ({}ns), Total records: {}", 
+                        executionTimeMs, executionTimeNanos, totalCount);
+                
+                String message = String.format("Timed query executed successfully in %dms. Total records: %d", 
+                    executionTimeMs, totalCount);
+                
+                return com.example.apache_iotdb.model.TimedQueryResponse.builder()
+                        .status("success")
+                        .message(message)
+                        .queryStartTime(queryStartTime)
+                        .queryEndTime(queryEndTime)
+                        .executionTimeMs(executionTimeMs)
+                        .executionTimeNanos(executionTimeNanos)
+                        .totalRecords((int) totalCount) // Count from queryResult
+                        .results(null) // No object mapping performed
+                        .hasNextPage(false)
+                        .build();
+            }
+                    
+        } catch (Exception e) {
+            long errorNanoTime = System.nanoTime();
+            java.time.LocalDateTime errorTime = java.time.LocalDateTime.now();
+            long executionTimeNanos = errorNanoTime - startNanoTime;
+            
+            log.error("Failed to execute Kavach TrainRRI query: {}", e.getMessage(), e);
+            
+            return com.example.apache_iotdb.model.TimedQueryResponse.builder()
+                    .status("error")
+                    .message("Query execution failed: " + e.getMessage())
+                    .queryStartTime(queryStartTime)
+                    .queryEndTime(errorTime)
+                    .executionTimeMs(executionTimeNanos / 1_000_000)
+                    .executionTimeNanos(executionTimeNanos)
+                    .totalRecords(0)
+                    .results(null)
+                    .build();
+        } finally {
+            if (session != null) {
+                releaseSession();
+            }
+        }
+    }
+    
+    /**
+     * Execute distinct values query for specified columns with timing measurement
+     */
+    public com.example.apache_iotdb.model.TimedQueryResponse executeKavachTrainRRIDistinctQuery(
+            String startDate, String endDate, String column, Integer limit) {
+        
+        long startNanoTime = System.nanoTime();
+        java.time.LocalDateTime queryStartTime = java.time.LocalDateTime.now();
+        Session session = null;
+        long totalExecutionTimeNanos;
+        
+        try {
+            // Get session from pool
+            session = getSession();
+            
+            // Set default column if none provided
+            if (column == null || column.trim().isEmpty()) {
+                column = "message_date";
+            }
+            
+            List<com.example.apache_iotdb.model.TimedQueryResponse.KavachQueryResult> allResults = new ArrayList<>();
+            
+            log.info("Executing distinct query for single column: {}", column);
+            
+            long queryStartNanoTime = System.nanoTime();
+            
+            // Execute single column query directly
+            com.example.apache_iotdb.model.TimedQueryResponse.KavachQueryResult result = 
+                executeIndividualDistinctQuery(column, startDate, endDate, limit);
+            
+            long queryEndNanoTime = System.nanoTime();
+            totalExecutionTimeNanos = queryEndNanoTime - queryStartNanoTime;
+            
+            // Add result to list
+            if (result != null) {
+                allResults.add(result);
+            }
+            
+            log.info("Completed distinct query for column '{}' in {}ms", 
+                    column, totalExecutionTimeNanos / 1_000_000);
+            
+            java.time.LocalDateTime queryEndTime = java.time.LocalDateTime.now();
+            long executionTimeMs = totalExecutionTimeNanos / 1_000_000;
+            
+            log.info("Distinct values query completed. Column: {}, Total execution time: {}ms", 
+                    column, executionTimeMs);
+            
+            String message = String.format("Distinct values query executed successfully for column '%s' in %dms.", 
+                column, executionTimeMs);
+            
+            return com.example.apache_iotdb.model.TimedQueryResponse.builder()
+                    .status("success")
+                    .message(message)
+                    .queryStartTime(queryStartTime)
+                    .queryEndTime(queryEndTime)
+                    .executionTimeMs(executionTimeMs)
+                    .executionTimeNanos(totalExecutionTimeNanos)
+                    .totalRecords(allResults.size()) // Number of columns processed
+                    .results(allResults) // Results for each column
+                    .pageSize(allResults.size())
+                    .hasNextPage(false)
+                    .build();
+                    
+        } catch (Exception e) {
+            long errorNanoTime = System.nanoTime();
+            java.time.LocalDateTime errorTime = java.time.LocalDateTime.now();
+            totalExecutionTimeNanos = errorNanoTime - startNanoTime;
+            
+            log.error("Failed to execute distinct values query: {}", e.getMessage(), e);
+            
+            return com.example.apache_iotdb.model.TimedQueryResponse.builder()
+                    .status("error")
+                    .message("Distinct values query failed: " + e.getMessage())
+                    .queryStartTime(queryStartTime)
+                    .queryEndTime(errorTime)
+                    .executionTimeMs(totalExecutionTimeNanos / 1_000_000)
+                    .executionTimeNanos(totalExecutionTimeNanos)
+                    .totalRecords(0)
+                    .results(null)
+                    .build();
+        } finally {
+            if (session != null) {
+                releaseSession();
+            }
+        }
+    }
+    
+    /**
+     * Execute distinct values query for single column with DB-only timing measurement
+     */
+    public com.example.apache_iotdb.model.TimedQueryResponse executeKavachTrainRRIDistinctQuerySingle(
+            String startDate, String endDate, String column, Integer limit) {
+        
+        long startNanoTime = System.nanoTime();
+        java.time.LocalDateTime queryStartTime = java.time.LocalDateTime.now();
+        Session session = null;
+        long totalExecutionTimeNanos;
+        
+        try {
+            // Get session from pool
+            session = getSession();
+            
+            // Set default column if none provided
+            if (column == null || column.trim().isEmpty()) {
+                column = "message_date";
+            }
+            
+            log.info("Executing distinct query for column: {}", column);
+            
+            // Build distinct query without LIMIT
+            String query = String.format("""
+                SELECT distinct(%s) 
+                FROM root.db.Kavach.TrainRRI.** 
+                WHERE time >= %sT00:00:00 AND time <= %sT00:00:00
+                ALIGN BY DEVICE
+                """, column, startDate, endDate);
+            
+            log.debug("Executing distinct query: {}", query);
+            
+            // Start timing for DB execution only
+            long dbStartNanoTime = System.nanoTime();
+            
+            // Execute query and collect distinct values
+            java.util.Set<String> distinctValues = new java.util.HashSet<>();
+            long dbExecutionTimeNanos = 0;
+            long dbExecutionTimeMs = 0;
+            long dbEndNanoTime = 0;
+            
+            try (var queryResult = session.executeQueryStatement(query)) {
+                // End timing for DB execution only - right after query execution
+                dbEndNanoTime = System.nanoTime();
+                dbExecutionTimeNanos = dbEndNanoTime - dbStartNanoTime;
+                dbExecutionTimeMs = dbExecutionTimeNanos / 1_000_000;
+                
+                // Process results - collect distinct values (client-side processing)
+                while (queryResult.hasNext()) {
+                    var record = queryResult.next();
+                    var fields = record.getFields();
+                    
+                    // With ALIGN BY DEVICE: field[0]=device, field[1]=distinct_value
+                    if (fields.size() >= 2 && fields.get(1) != null) {
+                        String value = fields.get(1).getStringValue();
+                        if (value != null && !value.trim().isEmpty() && !"[NULL]".equals(value)) {
+                            distinctValues.add(value);
+                        }
+                    }
+                }
+            }
+            
+            java.time.LocalDateTime queryEndTime = java.time.LocalDateTime.now();
+            totalExecutionTimeNanos = dbEndNanoTime - startNanoTime;
+            
+            // Convert distinct values to array
+            java.util.List<String> valuesList = new java.util.ArrayList<>(distinctValues);
+            java.util.Collections.sort(valuesList); // Sort for consistent display
+            
+            String message = String.format("Distinct values query completed successfully for column '%s' in %dms (DB only)", 
+                column, dbExecutionTimeMs);
+            
+            log.info("Distinct query completed: column '{}', {} distinct values, DB time: {}ms", 
+                column, distinctValues.size(), dbExecutionTimeMs);
+            
+            return com.example.apache_iotdb.model.TimedQueryResponse.builder()
+                    .status("success")
+                    .message(message)
+                    .queryStartTime(queryStartTime)
+                    .queryEndTime(queryEndTime)
+                    .executionTimeMs(dbExecutionTimeMs) // Only DB execution time
+                    .executionTimeNanos(dbExecutionTimeNanos) // Only DB execution time
+                    .totalRecords(distinctValues.size()) // Number of distinct values found
+                    .stringResults(valuesList) // Array of distinct values
+                    .pageSize(distinctValues.size())
+                    .hasNextPage(false)
+                    .build();
+                    
+        } catch (Exception e) {
+            long errorNanoTime = System.nanoTime();
+            java.time.LocalDateTime errorTime = java.time.LocalDateTime.now();
+            totalExecutionTimeNanos = errorNanoTime - startNanoTime;
+            
+            log.error("Failed to execute distinct values query: {}", e.getMessage(), e);
+            
+            return com.example.apache_iotdb.model.TimedQueryResponse.builder()
+                    .status("error")
+                    .message("Distinct values query failed: " + e.getMessage())
+                    .queryStartTime(queryStartTime)
+                    .queryEndTime(errorTime)
+                    .executionTimeMs(totalExecutionTimeNanos / 1_000_000)
+                    .executionTimeNanos(totalExecutionTimeNanos)
+                    .totalRecords(0)
+                    .results(null)
+                    .build();
+        } finally {
+            if (session != null) {
+                releaseSession();
+            }
+        }
+    }
+    
+    /**
+     * Execute individual distinct query for a single column (used for async execution)
+     */
+    private com.example.apache_iotdb.model.TimedQueryResponse.KavachQueryResult executeIndividualDistinctQuery(
+            String column, String startDate, String endDate, Integer limit) {
+        
+        Session individualSession = null;
+        long columnStartTime = System.nanoTime();
+        
+        try {
+            // Create individual session for this query to avoid conflicts
+            individualSession = new Session(host, port, username, password);
+            individualSession.open();
+            
+            // Build individual distinct query without LIMIT
+            String query = String.format("""
+                SELECT distinct(%s) 
+                FROM root.db.Kavach.TrainRRI.** 
+                WHERE time >= %sT00:00:00 AND time <= %sT00:00:00
+                ALIGN BY DEVICE
+                """, column, startDate, endDate);
+            
+            log.debug("Executing async distinct query for column '{}': {}", column, query);
+            
+            // Start timing for DB execution only
+            long dbStartNanoTime = System.nanoTime();
+            
+            // Execute query and collect distinct values
+            java.util.Set<String> distinctValues = new java.util.HashSet<>();
+            long dbExecutionTimeNanos = 0;
+            long dbExecutionTimeMs = 0;
+            
+            try (var queryResult = individualSession.executeQueryStatement(query)) {
+                // End timing for DB execution only - right after query execution
+                long dbEndNanoTime = System.nanoTime();
+                dbExecutionTimeNanos = dbEndNanoTime - dbStartNanoTime;
+                dbExecutionTimeMs = dbExecutionTimeNanos / 1_000_000;
+                
+                // Process results - collect distinct values (client-side processing)
+                while (queryResult.hasNext()) {
+                    var record = queryResult.next();
+                    var fields = record.getFields();
+                    
+                    // With ALIGN BY DEVICE: field[0]=device, field[1]=distinct_value
+                    if (fields.size() >= 2 && fields.get(1) != null) {
+                        String value = fields.get(1).getStringValue();
+                        if (value != null && !value.trim().isEmpty() && !"[NULL]".equals(value)) {
+                            distinctValues.add(value);
+                        }
+                    }
+                }
+                
+                // Create result with limited display values
+                java.util.List<String> valuesList = new java.util.ArrayList<>(distinctValues);
+                java.util.Collections.sort(valuesList); // Sort for consistent display
+                
+                // Limit displayed values to first 10 for readability, rest shown as count
+                String displayValues;
+                if (valuesList.size() <= 10) {
+                    displayValues = String.join(", ", valuesList);
+                } else {
+                    displayValues = String.join(", ", valuesList.subList(0, 10)) + 
+                        " ... (+" + (valuesList.size() - 10) + " more)";
+                }
+                
+                long totalExecutionTime = System.nanoTime() - columnStartTime;
+                
+                log.info("Async query for column '{}' completed: {} distinct values in {}ms", 
+                        column, distinctValues.size(), totalExecutionTime / 1_000_000);
+                
+                return com.example.apache_iotdb.model.TimedQueryResponse.KavachQueryResult.builder()
+                        .timestamp(System.currentTimeMillis())
+                        .deviceId("DISTINCT_" + column.toUpperCase())
+                        .messageDate(column) // Column name
+                        .messageTime("DISTINCT_RESULT")
+                        .messageSequence(distinctValues.size()) // Count of distinct values
+                        .packetName(displayValues) // Limited display of distinct values
+                        .build();
+            }
+            
+        } catch (Exception e) {
+            long totalExecutionTime = System.nanoTime() - columnStartTime;
+            log.error("Failed to execute async distinct query for column '{}' after {}ms: {}", 
+                    column, totalExecutionTime / 1_000_000, e.getMessage());
+            
+            // Return error result for this column
+            return com.example.apache_iotdb.model.TimedQueryResponse.KavachQueryResult.builder()
+                    .timestamp(System.currentTimeMillis())
+                    .deviceId("ERROR_" + column.toUpperCase())
+                    .messageDate(column) // Column name
+                    .messageTime("ERROR")
+                    .messageSequence(0) // No distinct values due to error
+                    .packetName("Query failed: " + e.getMessage())
+                    .build();
+                    
+        } finally {
+            // Always close the individual session
+            if (individualSession != null) {
+                try {
+                    individualSession.close();
+                } catch (Exception e) {
+                    log.warn("Error closing individual session for column '{}': {}", column, e.getMessage());
+                }
+            }
+        }
+    }
+    
     
     @PreDestroy
     public void shutdown() {

@@ -76,19 +76,38 @@ public class KafkaProducerService {
         props.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, StringSerializer.class.getName());
         
         // Performance optimizations
-        props.put(ProducerConfig.ACKS_CONFIG, acks);
-        props.put(ProducerConfig.RETRIES_CONFIG, retries);
-        props.put(ProducerConfig.BATCH_SIZE_CONFIG, batchSize);
-        props.put(ProducerConfig.LINGER_MS_CONFIG, lingerMs);
-        props.put(ProducerConfig.BUFFER_MEMORY_CONFIG, bufferMemory);
-        props.put(ProducerConfig.COMPRESSION_TYPE_CONFIG, compressionType);
+        // props.put(ProducerConfig.ACKS_CONFIG, acks);
+        // props.put(ProducerConfig.RETRIES_CONFIG, retries);
+        // props.put(ProducerConfig.BATCH_SIZE_CONFIG, batchSize);
+        // props.put(ProducerConfig.LINGER_MS_CONFIG, lingerMs);
+        // props.put(ProducerConfig.BUFFER_MEMORY_CONFIG, bufferMemory);
+        // props.put(ProducerConfig.COMPRESSION_TYPE_CONFIG, compressionType);
         
-        // Reliability settings
-        props.put(ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG, true);
+        // // Reliability settings
+        // props.put(ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG, true);
+        // props.put(ProducerConfig.MAX_IN_FLIGHT_REQUESTS_PER_CONNECTION, 5);
+
+        // props.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers);
+
+        // Key is String, VALUE is BYTES
+        // props.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class);
+        // props.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, ByteArraySerializer.class);
+
+        // Fast & safe tuning (adjust as needed)
+        props.put(ProducerConfig.ACKS_CONFIG, "all");
+        props.put(ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG, true);//1
         props.put(ProducerConfig.MAX_IN_FLIGHT_REQUESTS_PER_CONNECTION, 5);
+        props.put(ProducerConfig.RETRIES_CONFIG, Integer.MAX_VALUE);
+        props.put(ProducerConfig.RETRY_BACKOFF_MS_CONFIG, 200);
+        props.put(ProducerConfig.LINGER_MS_CONFIG, 30);
+        props.put(ProducerConfig.BATCH_SIZE_CONFIG, 1_048_576);         // 1 MB
+        props.put(ProducerConfig.BUFFER_MEMORY_CONFIG, 536_870_912L);   // 512 MB
+        props.put(ProducerConfig.COMPRESSION_TYPE_CONFIG, "snappy");      // or "snappy"
+        props.put(ProducerConfig.DELIVERY_TIMEOUT_MS_CONFIG, 120_000);
+        props.put(ProducerConfig.REQUEST_TIMEOUT_MS_CONFIG, 30_000);
         
         producer = new KafkaProducer<>(props);
-        executorService = Executors.newFixedThreadPool(4);
+        executorService = Executors.newFixedThreadPool(40);
         
         log.info("Kafka Producer initialized with bootstrap servers: {}", bootstrapServers);
     }
@@ -112,7 +131,7 @@ public class KafkaProducerService {
                 log.error("Failed to send message: {}", e.getMessage(), e);
                 throw new RuntimeException("Failed to send message", e);
             }
-        }, executorService != null ? executorService : Executors.newFixedThreadPool(4));
+        }, executorService != null ? executorService : Executors.newFixedThreadPool(40));
     }
     
     /**
@@ -125,7 +144,7 @@ public class KafkaProducerService {
                 .map(this::sendMessage)
                 .map(CompletableFuture::join)
                 .toList();
-        }, executorService != null ? executorService : Executors.newFixedThreadPool(4));
+        }, executorService != null ? executorService : Executors.newFixedThreadPool(40));
     }
     
     /**
@@ -142,7 +161,7 @@ public class KafkaProducerService {
             log.info("Starting to generate and send 6,000 test messages...");
             
             // Generate messages in batches for better performance
-            int messageBatchSize = 100;
+            int messageBatchSize = 1000;
             int totalMessages = 6000;
             
             for (int batch = 0; batch < totalMessages / messageBatchSize; batch++) {
